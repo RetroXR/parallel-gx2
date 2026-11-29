@@ -1,4 +1,6 @@
 #include "input/motion/MotionSample.h"
+#include "input/motion/VPADDirectionReference.h"
+#include "util/helpers/SeqlockValue.h"
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/vpad/vpad.h"
@@ -51,11 +53,6 @@
 
 extern bool isLaunchTypeELF;
 
-VPADDir g_vpadGyroDirOverwrite[VPAD_MAX_CONTROLLERS] =
-{
-		{{1.0f,0.0f,0.0f}, {0.0f,1.0f,0.0f}, {0.0f, 0.0f, 1.0f}},
-		{{1.0f,0.0f,0.0f}, {0.0f,1.0f,0.0f}, {0.0f, 0.0f, 1.0f}}
-};
 uint32 g_vpadGyroZeroDriftMode[VPAD_MAX_CONTROLLERS] = { VPAD_GYRO_ZERODRIFT_STANDARD, VPAD_GYRO_ZERODRIFT_STANDARD };
 
 struct VPACGyroDirRevise_t
@@ -65,17 +62,16 @@ struct VPACGyroDirRevise_t
 	float weight;
 } g_vpadGyroDirRevise[VPAD_MAX_CONTROLLERS] = {};
 
-// VPADSetGyroDirection: the title sets the GamePad's attitude to D. A
-// re-reference of the WORLD frame: rows of dir are the pad's axes in the
-// reference frame, so after a set at attitude A0, dir(t) = A(t) * A0^T * D --
-// D at the moment of the set, then following the pad's turns.
-struct VPADDirRef_t
+// Game threads can issue VPAD setters concurrently. Serialize the writers;
+// the sensor poll and VPADRead only load immutable snapshots.
+static std::mutex s_gyroSettingsMutex;
+static SeqlockValue<VPADDirectionReference> s_direction[VPAD_MAX_CONTROLLERS];
+static SeqlockValue<VPADAccRevise> s_accRevise[VPAD_MAX_CONTROLLERS];
+
+double vpad_gamepad_acc_correction(float magnitude, float seconds)
 {
-	bool set;
-	bool haveLast;
-	float m[9];     // A0^T * D, applied on the right
-	float last[9];  // the attitude last reported, before the correction
-} g_vpadDirRef[VPAD_MAX_CONTROLLERS];
+	return s_accRevise[0].Load().correction(magnitude, seconds);
+}
 
 struct VPADAccParam_t
 { // TODO P: use
@@ -140,7 +136,7 @@ extern bool libretro_get_touch_state(uint16_t* x, uint16_t* y);
 extern bool libretro_vpad_rumble_push(const uint8* pattern, uint8 length);
 extern void libretro_vpad_rumble_clear();
 extern bool libretro_gamepad_on_port1();
-extern bool libretro_get_gamepad_motion(MotionSample& out);
+extern bool libretro_get_gamepad_motion(MotionSample& out, double& correction);
 
 namespace vpad
 {
@@ -331,7 +327,8 @@ namespace vpad
 
 			// GamePad Motion, filled as VPADController::update_motion does
 			MotionSample motion;
-			if (libretro_get_gamepad_motion(motion))
+			double correction;
+			if (libretro_get_gamepad_motion(motion, correction))
 			{
 				float acc[3];
 				motion.getVPADAccelerometer(acc);
@@ -352,22 +349,7 @@ namespace vpad
 				status->gyroOrientation.z = gyroOrientation[2];
 				float attitude[9];
 				motion.getVPADAttitudeMatrix(attitude);
-				if (channel < VPAD_MAX_CONTROLLERS)
-				{
-					VPADDirRef_t& ref = g_vpadDirRef[channel];
-					std::copy(attitude, attitude + 9, ref.last);
-					ref.haveLast = true;
-					if (ref.set)
-					{
-						float out[9];
-						for (int i = 0; i < 3; i++)
-							for (int j = 0; j < 3; j++)
-								out[i * 3 + j] = attitude[i * 3 + 0] * ref.m[0 * 3 + j]
-									+ attitude[i * 3 + 1] * ref.m[1 * 3 + j]
-									+ attitude[i * 3 + 2] * ref.m[2 * 3 + j];
-						std::copy(out, out + 9, attitude);
-					}
-				}
+				s_direction[channel].Load().apply(attitude, correction);
 				status->dir.x.x = attitude[0];
 				status->dir.x.y = attitude[1];
 				status->dir.x.z = attitude[2];
@@ -1130,24 +1112,22 @@ void vpadExport_VPADSetGyroDirection(PPCInterpreter_t* hCPU)
 
 	if (channel < VPAD_MAX_CONTROLLERS)
 	{
-		g_vpadGyroDirOverwrite[channel] = *dir;
-		// Re-reference what VPADRead reports (g_vpadDirRef above): M = A0^T * D.
-		VPADDirRef_t& ref = g_vpadDirRef[channel];
-		const float d[9] = {
-			(float)dir->x.x, (float)dir->x.y, (float)dir->x.z,
-			(float)dir->y.x, (float)dir->y.y, (float)dir->y.z,
-			(float)dir->z.x, (float)dir->z.y, (float)dir->z.z};
-		float a0[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-		if (ref.haveLast)
-			std::copy(ref.last, ref.last + 9, a0);
-		for (int i = 0; i < 3; i++)
-			for (int j = 0; j < 3; j++)
-				ref.m[i * 3 + j] = a0[0 * 3 + i] * d[0 * 3 + j] + a0[1 * 3 + i] * d[1 * 3 + j] + a0[2 * 3 + i] * d[2 * 3 + j];
-		ref.set = true;
+		std::lock_guard lock(s_gyroSettingsMutex);
+		const float requested[9] = {
+			dir->x.x, dir->x.y, dir->x.z, dir->y.x, dir->y.y, dir->y.z, dir->z.x, dir->z.y, dir->z.z};
+		float raw[9] = {1,0,0, 0,1,0, 0,0,1};
+		MotionSample motion;
+		double correction = 0;
+		const bool haveMotion = channel == 0 && libretro_get_gamepad_motion(motion, correction);
+		if (haveMotion)
+			motion.getVPADAttitudeMatrix(raw);
+		VPADDirectionReference ref;
+		ref.set(raw, requested, correction);
+		s_direction[channel].Store(ref);
 		static uint32 s_sets = 0;
 		if (s_sets++ < 8 || s_sets % 300 == 0)
 			cemuLog_log(LogType::Force, "libretro: GamePad: the game set its attitude to x<{:.2f},{:.2f},{:.2f}> y<{:.2f},{:.2f},{:.2f}> z<{:.2f},{:.2f},{:.2f}> ({} sets{})",
-				d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], s_sets, ref.haveLast ? "" : ", before any motion");
+				requested[0], requested[1], requested[2], requested[3], requested[4], requested[5], requested[6], requested[7], requested[8], s_sets, haveMotion ? "" : ", before any motion");
 	}
 	else
 	{
@@ -1287,6 +1267,47 @@ namespace vpad
 
 	}
 
+	template<class Update>
+	static void updateAccRevise(uint32 channel, Update update)
+	{
+		if (channel >= VPAD_MAX_CONTROLLERS)
+			return;
+		std::lock_guard lock(s_gyroSettingsMutex);
+		auto settings = s_accRevise[channel].Load();
+		update(settings);
+		s_accRevise[channel].Store(settings);
+	}
+
+	void VPADEnableGyroAccRevise(uint32 channel)
+	{
+		updateAccRevise(channel, [](auto& s) { s.enabled = true; });
+	}
+
+	void VPADDisableGyroAccRevise(uint32 channel)
+	{
+		updateAccRevise(channel, [](auto& s) { s.enabled = false; });
+	}
+
+	void VPADSetGyroAccReviseParam(uint32 channel, float weight, float range)
+	{
+		updateAccRevise(channel, [=](auto& s) { s.weight = weight; s.range = range; });
+	}
+
+	void VPADGetGyroAccReviseParam(uint32 channel, float32be* weight, float32be* range)
+	{
+		if (channel >= VPAD_MAX_CONTROLLERS)
+			return;
+		const auto s = s_accRevise[channel].Load();
+		*weight = s.weight;
+		*range = s.range;
+	}
+
+	void VPADInitGyroAccReviseParam(uint32 channel)
+	{
+		const VPADAccRevise defaults;
+		VPADSetGyroAccReviseParam(channel, defaults.weight, defaults.range);
+	}
+
 	class : public COSModule
 	{
 		public:
@@ -1299,8 +1320,19 @@ namespace vpad
 		{
 			// A title's VPADSetGyroDirection is its own: the core stays loaded
 			// between titles, so the last one's must not turn this one's GamePad.
-			for (VPADDirRef_t& ref : g_vpadDirRef)
-				ref = {};
+			{
+				std::lock_guard lock(s_gyroSettingsMutex);
+				for (int ch = 0; ch < VPAD_MAX_CONTROLLERS; ++ch)
+				{
+					s_direction[ch].Store({});
+					s_accRevise[ch].Store({});
+				}
+			}
+			cafeExportRegister("vpad", VPADEnableGyroAccRevise, LogType::InputAPI);
+			cafeExportRegister("vpad", VPADDisableGyroAccRevise, LogType::InputAPI);
+			cafeExportRegister("vpad", VPADSetGyroAccReviseParam, LogType::InputAPI);
+			cafeExportRegister("vpad", VPADGetGyroAccReviseParam, LogType::InputAPI);
+			cafeExportRegister("vpad", VPADInitGyroAccReviseParam, LogType::InputAPI);
 			cafeExportRegister("vpad", VPADSetBtnRepeat, LogType::InputAPI);
 			cafeExportRegister("vpad", VPADSetSamplingCallback, LogType::InputAPI);
 			cafeExportRegister("vpad", VPADRead, LogType::InputAPI);

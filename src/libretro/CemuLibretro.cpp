@@ -1467,7 +1467,16 @@ static bool s_motion_active = false;
 // handed to the guest's threads through a SeqlockValue, so a VPADRead on the
 // emulated CPU and the frame that samples the sensors never wait on each other
 static WiiUMotionHandler s_motion_handler;
-static SeqlockValue<MotionSample> s_motion_sample;
+struct GamePadMotion
+{
+	MotionSample motion;
+	double correction;
+	bool valid;
+};
+static SeqlockValue<GamePadMotion> s_motion_sample;
+// Monotonic across sensor disable/enable, including while no one polls VPADRead.
+static double s_motion_correction = 0;
+extern double vpad_gamepad_acc_correction(float magnitude, float seconds);
 // GamePad Motion Filter, kept apart from the handler: a reset of the handler
 // (s_motion_handler = {}) must not drop it.
 static bool s_motion_exact = false;
@@ -1498,12 +1507,15 @@ static void libretro_set_motion(bool want)
 		}
 		s_motion_handler = {};
 		s_motion_handler.setExactSensors(s_motion_exact);
-		s_motion_sample.Store(MotionSample{});
+		s_motion_sample.Store({{}, s_motion_correction, false});
 		s_motion_last = {};
 		return;
 	}
-	if (!want)
+	if (!want && s_motion_active)
+	{
 		s_motion_active = false;
+		s_motion_sample.Store({{}, s_motion_correction, false});
+	}
 }
 
 static void libretro_poll_motion()
@@ -1523,9 +1535,12 @@ static void libretro_poll_motion()
 		? 1.0f / 60.0f
 		: std::chrono::duration<float>(now - s_motion_last).count();
 	s_motion_last = now;
-	s_motion_handler.processMotionSample(std::clamp(dt, 0.0001f, 0.25f),
+	const float step = std::clamp(dt, 0.0001f, 0.25f);
+	s_motion_handler.processMotionSample(step,
 		gx, -gy, -gz, -ax, ay, az);
-	s_motion_sample.Store(s_motion_handler.getMotionSample());
+	auto motion = s_motion_handler.getMotionSample();
+	s_motion_correction += vpad_gamepad_acc_correction(motion.getVPADAccMagnitude(), step);
+	s_motion_sample.Store({motion, s_motion_correction, true});
 }
 
 // GamePad Motion Filter: Exact Sensors skips the IMU's bias learning and its
@@ -1546,12 +1561,12 @@ static void libretro_set_motion_exact(bool exact)
 
 // For vpad.cpp: the GamePad's motion, false when GamePad Motion is off or
 // the frontend has no sensors
-bool libretro_get_gamepad_motion(MotionSample& out)
+bool libretro_get_gamepad_motion(MotionSample& out, double& correction)
 {
-	if (!s_motion_active)
-		return false;
-	out = s_motion_sample.Load();
-	return true;
+	const auto sample = s_motion_sample.Load();
+	correction = sample.correction;
+	out = sample.motion;
+	return sample.valid;
 }
 
 // ---- Rumble ----------------------------------------------------------------
@@ -7747,7 +7762,7 @@ bool libretro_get_touch_state(uint16_t* x, uint16_t* y)
 	// surface, which we treat as a 1280x720 (SCREEN_WIDTH x SCREEN_HEIGHT)
 	// virtual canvas. In composite DRC modes (SBS / TopBottom / PiP / Both
 	// Screens) only the DRC sub-rect is the touchable area; clicks elsewhere
-	// don't belong on the GamePad. Map pointer → canvas → DRC sub-rect →
+	// don't belong on the GamePad. Map pointer â†’ canvas â†’ DRC sub-rect â†’
 	// GamePad touchscreen.
 	// The result is in the touch panel's raw units, as VPADController hands
 	// them to games (x 92..3975, y 3841..147 from top to bottom): games
