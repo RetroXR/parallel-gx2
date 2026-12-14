@@ -1446,7 +1446,16 @@ static bool s_motion_active = false;
 // handed to the guest's threads through a SeqlockValue, so a VPADRead on the
 // emulated CPU and the frame that samples the sensors never wait on each other
 static WiiUMotionHandler s_motion_handler;
-static SeqlockValue<MotionSample> s_motion_sample;
+struct GamePadMotion
+{
+	MotionSample motion;
+	double correction;
+	bool valid;
+};
+static SeqlockValue<GamePadMotion> s_motion_sample;
+// Monotonic across sensor disable/enable, including while no one polls VPADRead.
+static double s_motion_correction = 0;
+extern double vpad_gamepad_acc_correction(float magnitude, float seconds);
 static std::chrono::steady_clock::time_point s_motion_last{};
 
 static void libretro_set_motion(bool want)
@@ -1473,12 +1482,15 @@ static void libretro_set_motion(bool want)
 			s_sensor_interface.set_sensor_state(0, RETRO_SENSOR_GYROSCOPE_DISABLE, 0);
 		}
 		s_motion_handler = {};
-		s_motion_sample.Store(MotionSample{});
+		s_motion_sample.Store({{}, s_motion_correction, false});
 		s_motion_last = {};
 		return;
 	}
-	if (!want)
+	if (!want && s_motion_active)
+	{
 		s_motion_active = false;
+		s_motion_sample.Store({{}, s_motion_correction, false});
+	}
 }
 
 static void libretro_poll_motion()
@@ -1498,19 +1510,22 @@ static void libretro_poll_motion()
 		? 1.0f / 60.0f
 		: std::chrono::duration<float>(now - s_motion_last).count();
 	s_motion_last = now;
-	s_motion_handler.processMotionSample(std::clamp(dt, 0.0001f, 0.25f),
+	const float step = std::clamp(dt, 0.0001f, 0.25f);
+	s_motion_handler.processMotionSample(step,
 		gx, -gy, -gz, -ax, ay, az);
-	s_motion_sample.Store(s_motion_handler.getMotionSample());
+	auto motion = s_motion_handler.getMotionSample();
+	s_motion_correction += vpad_gamepad_acc_correction(motion.getVPADAccMagnitude(), step);
+	s_motion_sample.Store({motion, s_motion_correction, true});
 }
 
 // For vpad.cpp: the GamePad's motion, false when GamePad Motion is off or
 // the frontend has no sensors
-bool libretro_get_gamepad_motion(MotionSample& out)
+bool libretro_get_gamepad_motion(MotionSample& out, double& correction)
 {
-	if (!s_motion_active)
-		return false;
-	out = s_motion_sample.Load();
-	return true;
+	const auto sample = s_motion_sample.Load();
+	correction = sample.correction;
+	out = sample.motion;
+	return sample.valid;
 }
 
 // ---- Rumble ----------------------------------------------------------------
