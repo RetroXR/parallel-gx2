@@ -3,6 +3,7 @@
 #
 #   Windows  parallel_gx2_libretro.dll.zip          containing parallel_gx2_libretro.dll
 #   Linux    parallel_gx2_libretro.so.zip           containing parallel_gx2_libretro.so
+#   Linux arm64 parallel_gx2_libretro_arm64.so.zip  containing parallel_gx2_libretro.so
 #   Android  parallel_gx2_libretro_android.so.zip   containing parallel_gx2_libretro_android.so
 #   macOS    parallel_gx2_libretro_arm64.dylib.zip and parallel_gx2_libretro_x86_64.dylib.zip,
 #            each containing parallel_gx2_libretro.dylib
@@ -64,8 +65,16 @@ jobs:
           path: parallel_gx2_libretro.dll.zip
 
   linux:
-    name: Linux x64
-    runs-on: ubuntu-22.04
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # arm64 on GitHub's native arm64 runner (no cross compile): the same build,
+    # published beside the x86_64 one with an _arm64 suffix. The x86_64 asset
+    # keeps its old name, which retroXR builds already out there download.
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04, suffix: '' }
+          - { arch: arm64, runner: ubuntu-22.04-arm, suffix: _arm64 }
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
@@ -82,11 +91,11 @@ jobs:
       - name: Package
         run: |
           mkdir -p stage && cp parallel_gx2_libretro.so stage/
-          (cd stage && zip -q -X ../parallel_gx2_libretro.so.zip parallel_gx2_libretro.so)
+          (cd stage && zip -q -X ../parallel_gx2_libretro${{ matrix.suffix }}.so.zip parallel_gx2_libretro.so)
       - uses: actions/upload-artifact@v6
         with:
-          name: linux
-          path: parallel_gx2_libretro.so.zip
+          name: linux${{ matrix.suffix }}
+          path: parallel_gx2_libretro${{ matrix.suffix }}.so.zip
 
   android:
     name: Android arm64
@@ -155,7 +164,7 @@ jobs:
           ls -lh dist
           cat > notes.md <<'NOTES'
           parallel-gx2 (libretro's Cemu core) built from RetroXR's branch for
-          RetroXR: Windows x64, Linux x64, Android arm64, and macOS arm64 and
+          RetroXR: Windows x64, Linux x64 and arm64, Android arm64, and macOS arm64 and
           x86_64. The source is this tag. Cemu is MPL-2.0.
 
           Over libretro's branch: the GamePad's speaker through the controller
